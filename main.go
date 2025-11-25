@@ -25,8 +25,8 @@ type PackageInfo struct {
 	Dependencies map[string]string `json:"dependencies"`
 }
 
-// MaliciousPackage represents a package from the CSV
-type MaliciousPackage struct {
+// PackageVersion represents a detected package with its version
+type PackageVersion struct {
 	Name    string
 	Version string
 }
@@ -58,7 +58,8 @@ func main() {
 	fmt.Printf("Found %d package-lock.json files\n", len(packageLockFiles))
 
 	// Process each package-lock.json file
-	allPackages := make(map[string]string) // name -> version
+	// Use map with "name@version" as key to deduplicate while preserving different versions
+	allPackages := make(map[string]PackageVersion) // key: "name@version" -> PackageVersion
 	for _, lockFile := range packageLockFiles {
 		fmt.Printf("\nProcessing: %s\n", lockFile)
 		packages, err := parsePackageLock(lockFile)
@@ -67,20 +68,23 @@ func main() {
 			continue
 		}
 
-		// Merge packages (deduplicate)
-		for name, version := range packages {
-			allPackages[name] = version
+		// Merge packages (deduplicate by name@version key)
+		for _, pkg := range packages {
+			key := pkg.Name + "@" + pkg.Version
+			allPackages[key] = pkg
 		}
 	}
 
-	fmt.Printf("\nTotal unique packages found: %d\n", len(allPackages))
+	fmt.Printf("\nTotal unique package@version combinations found: %d\n", len(allPackages))
 
 	// Check for malicious packages
 	fmt.Println("\n=== Checking for malicious packages ===")
 	foundCount := 0
-	for packageName := range allPackages {
-		if _, exists := maliciousPackages[packageName]; exists {
-			validate(packageName, allPackages[packageName])
+	for _, pkg := range allPackages {
+		if versionPatterns, exists := maliciousPackages[pkg.Name]; exists {
+			// For now, just report the match without version comparison
+			// Version comparison will be implemented later
+			validate(pkg.Name, pkg.Version, versionPatterns)
 			foundCount++
 		}
 	}
@@ -93,7 +97,8 @@ func main() {
 }
 
 // downloadAndParseCSV downloads the CSV file and parses it
-func downloadAndParseCSV() (map[string]MaliciousPackage, error) {
+// Returns a map of package name to array of malicious version patterns
+func downloadAndParseCSV() (map[string][]string, error) {
 	resp, err := http.Get(csvURL)
 	if err != nil {
 		return nil, err
@@ -110,7 +115,7 @@ func downloadAndParseCSV() (map[string]MaliciousPackage, error) {
 		return nil, err
 	}
 
-	maliciousPackages := make(map[string]MaliciousPackage)
+	maliciousPackages := make(map[string][]string)
 
 	// Skip header row
 	for i, record := range records {
@@ -119,11 +124,10 @@ func downloadAndParseCSV() (map[string]MaliciousPackage, error) {
 		}
 		if len(record) >= 2 {
 			packageName := strings.TrimSpace(record[0])
-			version := strings.TrimSpace(record[1])
-			maliciousPackages[packageName] = MaliciousPackage{
-				Name:    packageName,
-				Version: version,
-			}
+			versionPattern := strings.TrimSpace(record[1])
+
+			// Append version pattern to the array for this package
+			maliciousPackages[packageName] = append(maliciousPackages[packageName], versionPattern)
 		}
 	}
 
@@ -150,7 +154,7 @@ func findPackageLockFiles(root string) ([]string, error) {
 }
 
 // parsePackageLock parses a package-lock.json file and extracts packages
-func parsePackageLock(filePath string) (map[string]string, error) {
+func parsePackageLock(filePath string) ([]PackageVersion, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
@@ -167,7 +171,8 @@ func parsePackageLock(filePath string) (map[string]string, error) {
 		return nil, err
 	}
 
-	packages := make(map[string]string)
+	// Use a map temporarily to avoid duplicates within the same file
+	packageMap := make(map[string]PackageVersion)
 
 	// Extract packages from the "packages" field
 	for pkgPath, pkgInfo := range lockFile.Packages {
@@ -179,39 +184,58 @@ func parsePackageLock(filePath string) (map[string]string, error) {
 			// For root package, extract dependencies
 			for depName, depVersion := range pkgInfo.Dependencies {
 				// Clean version specifiers (^, ~, etc.)
-				cleanVersion := strings.TrimPrefix(depVersion, "^")
-				cleanVersion = strings.TrimPrefix(cleanVersion, "~")
-				cleanVersion = strings.TrimPrefix(cleanVersion, ">=")
-				cleanVersion = strings.TrimPrefix(cleanVersion, "<=")
-				cleanVersion = strings.TrimPrefix(cleanVersion, ">")
-				cleanVersion = strings.TrimPrefix(cleanVersion, "<")
-				packages[depName] = cleanVersion
+				cleanVersion := cleanVersionSpecifier(depVersion)
+				key := depName + "@" + cleanVersion
+				packageMap[key] = PackageVersion{
+					Name:    depName,
+					Version: cleanVersion,
+				}
 			}
 			continue
 		}
 
 		// Add the package itself
 		if pkgInfo.Version != "" {
-			packages[cleanName] = pkgInfo.Version
+			key := cleanName + "@" + pkgInfo.Version
+			packageMap[key] = PackageVersion{
+				Name:    cleanName,
+				Version: pkgInfo.Version,
+			}
 		}
 
 		// Extract dependencies
 		for depName, depVersion := range pkgInfo.Dependencies {
 			// Clean version specifiers
-			cleanVersion := strings.TrimPrefix(depVersion, "^")
-			cleanVersion = strings.TrimPrefix(cleanVersion, "~")
-			cleanVersion = strings.TrimPrefix(cleanVersion, ">=")
-			cleanVersion = strings.TrimPrefix(cleanVersion, "<=")
-			cleanVersion = strings.TrimPrefix(cleanVersion, ">")
-			cleanVersion = strings.TrimPrefix(cleanVersion, "<")
-			packages[depName] = cleanVersion
+			cleanVersion := cleanVersionSpecifier(depVersion)
+			key := depName + "@" + cleanVersion
+			packageMap[key] = PackageVersion{
+				Name:    depName,
+				Version: cleanVersion,
+			}
 		}
+	}
+
+	// Convert map to slice
+	packages := make([]PackageVersion, 0, len(packageMap))
+	for _, pkg := range packageMap {
+		packages = append(packages, pkg)
 	}
 
 	return packages, nil
 }
 
+// cleanVersionSpecifier removes version range operators from version strings
+func cleanVersionSpecifier(version string) string {
+	// Remove common version specifiers
+	prefixes := []string{"^", "~", ">=", "<=", ">", "<", "="}
+	for _, prefix := range prefixes {
+		version = strings.TrimPrefix(version, prefix)
+	}
+	return strings.TrimSpace(version)
+}
+
 // validate checks if a package is malicious (placeholder implementation)
-func validate(packageName, version string) {
-	fmt.Printf("⚠️  FOUND MALICIOUS PACKAGE: %s@%s\n", packageName, version)
+// Version comparison will be implemented later
+func validate(packageName, version string, maliciousVersions []string) {
+	fmt.Printf("⚠️  FOUND MALICIOUS PACKAGE: %s@%s (malicious versions: %v)\n", packageName, version, maliciousVersions)
 }
