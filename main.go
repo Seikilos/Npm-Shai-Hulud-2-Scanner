@@ -31,6 +31,12 @@ type PackageVersion struct {
 	Version string
 }
 
+// VersionCheck represents a parsed version constraint
+type VersionCheck struct {
+	Operator string // "=" (only supported operator for now)
+	Version  string // "1.0.3"
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Println("Usage: go run main.go <directory>")
@@ -80,12 +86,18 @@ func main() {
 	// Check for malicious packages
 	fmt.Println("\n=== Checking for malicious packages ===")
 	foundCount := 0
+	errorCount := 0
 	for _, pkg := range allPackages {
 		if versionPatterns, exists := maliciousPackages[pkg.Name]; exists {
-			// For now, just report the match without version comparison
-			// Version comparison will be implemented later
-			validate(pkg.Name, pkg.Version, versionPatterns)
-			foundCount++
+			matched, err := validate(pkg.Name, pkg.Version, versionPatterns)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error validating %s@%s: %v\n", pkg.Name, pkg.Version, err)
+				errorCount++
+				continue
+			}
+			if matched {
+				foundCount++
+			}
 		}
 	}
 
@@ -93,6 +105,10 @@ func main() {
 		fmt.Println("No malicious packages found!")
 	} else {
 		fmt.Printf("\nTotal malicious packages found: %d\n", foundCount)
+	}
+
+	if errorCount > 0 {
+		fmt.Fprintf(os.Stderr, "\nWarning: %d validation errors occurred\n", errorCount)
 	}
 }
 
@@ -234,8 +250,86 @@ func cleanVersionSpecifier(version string) string {
 	return strings.TrimSpace(version)
 }
 
-// validate checks if a package is malicious (placeholder implementation)
-// Version comparison will be implemented later
-func validate(packageName, version string, maliciousVersions []string) {
-	fmt.Printf("⚠️  FOUND MALICIOUS PACKAGE: %s@%s (malicious versions: %v)\n", packageName, version, maliciousVersions)
+// parseVersionCheck parses a single version check like "= 1.0.6"
+func parseVersionCheck(checkStr string) (VersionCheck, error) {
+	checkStr = strings.TrimSpace(checkStr)
+
+	if checkStr == "" {
+		return VersionCheck{}, fmt.Errorf("empty version check string")
+	}
+
+	// Try to find operator
+	if strings.HasPrefix(checkStr, "==") {
+		version := strings.TrimSpace(checkStr[2:])
+		return VersionCheck{Operator: "=", Version: version}, nil
+	} else if strings.HasPrefix(checkStr, "=") {
+		version := strings.TrimSpace(checkStr[1:])
+		return VersionCheck{Operator: "=", Version: version}, nil
+	}
+
+	// Check for unsupported operators
+	unsupported := []string{">=", "<=", ">", "<", "~", "^"}
+	for _, op := range unsupported {
+		if strings.HasPrefix(checkStr, op) {
+			return VersionCheck{}, fmt.Errorf("unsupported operator '%s' found. Please update codebase to support this operator", op)
+		}
+	}
+
+	return VersionCheck{}, fmt.Errorf("unable to parse version check: %s", checkStr)
+}
+
+// parseVersionPattern parses a version pattern like "= 1.0.6 || = 1.0.5"
+func parseVersionPattern(pattern string) ([]VersionCheck, error) {
+	// Split by || to get individual version checks
+	parts := strings.Split(pattern, "||")
+
+	var checks []VersionCheck
+	for _, part := range parts {
+		check, err := parseVersionCheck(part)
+		if err != nil {
+			return nil, err
+		}
+		checks = append(checks, check)
+	}
+
+	return checks, nil
+}
+
+// matchesVersionPattern checks if an installed version matches a version pattern
+func matchesVersionPattern(installedVersion string, pattern string) (bool, error) {
+	checks, err := parseVersionPattern(pattern)
+	if err != nil {
+		return false, err
+	}
+
+	// OR logic: return true if ANY check matches
+	for _, check := range checks {
+		if check.Operator == "=" && check.Version == installedVersion {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// validate checks if a package version matches any malicious version patterns
+func validate(packageName, version string, maliciousVersions []string) (bool, error) {
+	// Check each pattern in the array
+	for _, pattern := range maliciousVersions {
+		if pattern == "" {
+			continue
+		}
+
+		matched, err := matchesVersionPattern(version, pattern)
+		if err != nil {
+			return false, fmt.Errorf("error matching pattern '%s': %w", pattern, err)
+		}
+
+		if matched {
+			fmt.Printf("⚠️  FOUND MALICIOUS PACKAGE: %s@%s (matched pattern: %s)\n", packageName, version, pattern)
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
